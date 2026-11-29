@@ -1466,7 +1466,11 @@ async function onCFDIFiles(fileList){
       if(m.estatus==="cancelado")cancel++;
       if(existing.has(m.uuid)){
         const cur=existing.get(m.uuid), curEst=cur.estatus||"vigente";
-        if(curEst!==m.estatus){statusUpd.push({uuid:m.uuid,estatus:m.estatus,fecha_cancelacion:m.fechaCancel});actual++;}
+        const patch={};
+        if(curEst!==m.estatus){patch.estatus=m.estatus;patch.fecha_cancelacion=m.fechaCancel;}
+        if(m.fecha&&(cur.fecha||"")!==m.fecha)patch.fecha=m.fecha;               // corrige la fecha desde el SAT
+        if((cur.origen||"")==="metadata"){const sub=n2m(m.total/(1+RATE));patch.subtotal=sub;patch.iva=n2m(m.total-sub);patch.total=m.total;patch.tipo_comp=m.efecto;}
+        if(Object.keys(patch).length){statusUpd.push({uuid:m.uuid,patch});actual++;}
         continue;
       }
       batchU.add(m.uuid);
@@ -1486,7 +1490,7 @@ async function onCFDIFiles(fileList){
                  if(colErr(error.message)){toast("Corre el SQL de Metadata (faltan columnas)");return;} throw error; }
     }
     for(const s of statusUpd){
-      const {error}=await sb.from("cfdis").update({estatus:s.estatus,fecha_cancelacion:s.fecha_cancelacion}).eq("comercio_id",CID).eq("uuid",s.uuid);
+      const {error}=await sb.from("cfdis").update(s.patch).eq("comercio_id",CID).eq("uuid",s.uuid);
       if(error&&colErr(error.message)){toast("Corre el SQL de Metadata (faltan columnas)");return;}
     }
   }catch(e){ toast("Error al guardar: "+(e.message||e)); }
