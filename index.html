@@ -980,8 +980,8 @@ function renderResumen(){
 
 // --- DATOS de los reportes FISCALES: se calculan desde los CFDIs (facturas) ---
 function estadoData(){
-  const emit=(STATE.cfdis||[]).filter(c=>c.tipo==="emitido"&&inMonth(c.fecha));
-  const recib=(STATE.cfdis||[]).filter(c=>c.tipo==="recibido"&&inMonth(c.fecha));
+  const emit=cfdiVig().filter(c=>c.tipo==="emitido"&&inMonth(c.fecha));
+  const recib=cfdiVig().filter(c=>c.tipo==="recibido"&&inMonth(c.fecha));
   const sg=c=>c.tipo_comp==="E"?-1:1;
   const ingresos=emit.reduce((a,c)=>a+sg(c)*(+c.subtotal||0),0);
   const ivaTras=emit.reduce((a,c)=>a+sg(c)*(+c.iva||0),0);
@@ -996,7 +996,7 @@ function estadoData(){
 }
 function libroMovs(){
   const sg=c=>c.tipo_comp==="E"?-1:1;
-  return (STATE.cfdis||[]).map(c=>{
+  return cfdiVig().map(c=>{
     const emit=c.tipo==="emitido", u=String(c.uuid||"").slice(0,8);
     return {fecha:c.fecha, label:emit?"Factura":"Compra/Gasto",
       grupo:emit?"Ingresos (ventas facturadas)":"Deducciones (compras/gastos)",
@@ -1208,7 +1208,7 @@ function postings(){
     if(Math.abs(diff)>=0.005){ if(diff>0)legs.push(["ajustes",0,diff]); else legs.push(["ajustes",-diff,0]); }
     legs.forEach(l=>{ if((l[1]||0)!==0||(l[2]||0)!==0)P.push({fecha,key:l[0],debe:l[1]||0,haber:l[2]||0}); });
   };
-  (STATE.cfdis||[]).forEach(c=>{
+  cfdiVig().forEach(c=>{
     if(!c.fecha)return;
     const s=c.tipo_comp==="E"?-1:1;
     const sub=s*(+c.subtotal||0), iva=s*(+c.iva||0), tot=s*(+c.total||0);
@@ -1394,43 +1394,109 @@ function parseCFDI(txt){
     };
   }catch(e){return null;}
 }
+// Lee el Metadata del SAT (descarga masiva, delimitado por ~ o ,). Devuelve filas.
+function parseMetadata(txt){
+  const lines=txt.split(/\r?\n/).filter(l=>l.trim());
+  if(!lines.length)return [];
+  const delim = lines[0].indexOf("~")>=0?"~":(lines[0].indexOf(",")>=0?",":"~");
+  const head=lines[0].split(delim).map(h=>h.trim().toLowerCase().replace(/\s/g,""));
+  const hasHdr=head.some(h=>h.includes("uuid"));
+  const find=(...keys)=>{for(const k of keys){const i=head.findIndex(h=>h.includes(k));if(i>=0)return i;}return -1;};
+  const col = hasHdr ? {u:find("uuid"),re:find("rfcemisor"),ne:find("nombreemisor"),rr:find("rfcreceptor"),nr:find("nombrereceptor"),f:find("fechaemision","fecha"),m:find("monto","total"),ef:find("efecto"),es:find("estatus","estado"),fc:find("fechacancel")}
+                      : {u:0,re:1,ne:2,rr:3,nr:4,f:6,m:8,ef:9,es:10,fc:11};
+  const out=[];
+  for(let i=hasHdr?1:0;i<lines.length;i++){
+    const p=lines[i].split(delim);
+    const uuid=((p[col.u]||"").trim()).toUpperCase(); if(!uuid)continue;
+    const est=(p[col.es]||"").trim();
+    out.push({
+      uuid,
+      rfcE:(p[col.re]||"").trim().toUpperCase(), nombreE:(p[col.ne]||"").trim(),
+      rfcR:(p[col.rr]||"").trim().toUpperCase(), nombreR:(p[col.nr]||"").trim(),
+      fecha:((p[col.f]||"").trim().slice(0,10))||"",
+      total:parseFloat(String(p[col.m]||"0").replace(/[^0-9.\-]/g,""))||0,
+      efecto:((p[col.ef]||"I").trim().toUpperCase().charAt(0))||"I",
+      estatus:(est==="0"||/cancel/i.test(est))?"cancelado":"vigente",
+      fechaCancel:((p[col.fc]||"").trim().slice(0,10))||null
+    });
+  }
+  return out;
+}
 async function onCFDIFiles(fileList){
   const rfc=fiscRFC();
   if(!rfc){toast("Primero escribe tu RFC en Catálogo SAT");return;}
-  const files=[...fileList].filter(f=>/\.xml$/i.test(f.name)||/xml/i.test(f.type));
-  const pdfs=[...fileList].filter(f=>/\.pdf$/i.test(f.name));
-  if(!files.length){toast(pdfs.length?"Sube el XML (el PDF es solo respaldo visual)":"No se encontró XML");return;}
-  let ok=0,dup=0,bad=0,otro=0;
-  const rows=[];
-  for(const f of files){
+  const all=[...fileList];
+  const xmlFiles=all.filter(f=>/\.xml$/i.test(f.name)||/xml/i.test(f.type));
+  const metaFiles=all.filter(f=>/\.(txt|csv)$/i.test(f.name));
+  const pdfs=all.filter(f=>/\.pdf$/i.test(f.name));
+  if(!xmlFiles.length&&!metaFiles.length){toast(pdfs.length?"Sube el XML o el Metadata (.txt del SAT)":"Sube XML (.xml) o Metadata (.txt)");return;}
+  let dup=0,bad=0,otro=0,nuevos=0,actual=0,cancel=0,omit=0;
+  const RATE=0.16, n2m=v=>Math.round(v*100)/100;
+  const existing=new Map(); (STATE.cfdis||[]).forEach(c=>existing.set(String(c.uuid||"").toUpperCase(),c));
+  const batchU=new Set();
+  // --- XML (detalle exacto) ---
+  const xmlRows=[];
+  for(const f of xmlFiles){
     let txt; try{txt=await f.text();}catch(e){bad++;continue;}
     const d=parseCFDI(txt); if(!d){bad++;continue;}
     let tipo; if(d.rfc_emisor===rfc)tipo="emitido"; else if(d.rfc_receptor===rfc)tipo="recibido"; else {otro++;continue;}
-    rows.push({comercio_id:CID,uuid:d.uuid,tipo,tipo_comp:d.tipo_comp,fecha:d.fecha,rfc_emisor:d.rfc_emisor,nombre_emisor:d.nombre_emisor,rfc_receptor:d.rfc_receptor,nombre_receptor:d.nombre_receptor,subtotal:d.subtotal,descuento:d.descuento,iva:d.iva,ret_iva:d.ret_iva,ret_isr:d.ret_isr,total:d.total,metodo_pago:d.metodo_pago,forma_pago:d.forma_pago,uso_cfdi:d.uso_cfdi,moneda:d.moneda,xml:d.xml});
+    if(batchU.has(d.uuid)){dup++;continue;} batchU.add(d.uuid);
+    xmlRows.push({comercio_id:CID,uuid:d.uuid,tipo,tipo_comp:d.tipo_comp,fecha:d.fecha,rfc_emisor:d.rfc_emisor,nombre_emisor:d.nombre_emisor,rfc_receptor:d.rfc_receptor,nombre_receptor:d.nombre_receptor,subtotal:d.subtotal,descuento:d.descuento,iva:d.iva,ret_iva:d.ret_iva,ret_isr:d.ret_isr,total:d.total,metodo_pago:d.metodo_pago,forma_pago:d.forma_pago,uso_cfdi:d.uso_cfdi,moneda:d.moneda,xml:d.xml,estatus:"vigente",origen:"xml"});
   }
-  // quitar duplicados por uuid dentro del mismo lote (Postgres no deja tocar la misma fila 2 veces)
-  const vistos=new Set(), rows2=[];
-  for(const r of rows){ if(!r.uuid||vistos.has(r.uuid)){dup++;continue;} vistos.add(r.uuid); rows2.push(r); }
-  if(rows2.length){
-    // subir en bloques chicos, por si son muchos; upsert = no duplica con lo ya guardado
-    try{
-      for(let i=0;i<rows2.length;i+=50){
-        const chunk=rows2.slice(i,i+50);
-        const {error}=await sb.from("cfdis").upsert(chunk,{onConflict:"comercio_id,uuid",ignoreDuplicates:false}).select();
-        if(error){ if(/relation|does not exist|cfdis/i.test(error.message)){toast("Falta crear la tabla 'cfdis' (corre el SQL)");return;} throw error; }
-        ok+=chunk.length;
+  // --- Metadata (todo + estatus) ---
+  const metaNuevos=[], statusUpd=[];
+  for(const f of metaFiles){
+    let txt; try{txt=await f.text();}catch(e){bad++;continue;}
+    for(const m of parseMetadata(txt)){
+      if(m.efecto!=="I"&&m.efecto!=="E"){omit++;continue;}
+      let tipo; if(m.rfcE===rfc)tipo="emitido"; else if(m.rfcR===rfc)tipo="recibido"; else {otro++;continue;}
+      if(batchU.has(m.uuid)){dup++;continue;}
+      if(m.estatus==="cancelado")cancel++;
+      if(existing.has(m.uuid)){
+        const cur=existing.get(m.uuid), curEst=cur.estatus||"vigente";
+        if(curEst!==m.estatus){statusUpd.push({uuid:m.uuid,estatus:m.estatus,fecha_cancelacion:m.fechaCancel});actual++;}
+        continue;
       }
-    }catch(e){ toast("Error al guardar: "+(e.message||e)); }
-    const xc=await sb.from("cfdis").select("*").eq("comercio_id",CID).order("fecha",{ascending:false});
-    STATE.cfdis=(xc&&xc.data)||[];
+      batchU.add(m.uuid);
+      const sub=n2m(m.total/(1+RATE)), iva=n2m(m.total-sub);
+      metaNuevos.push({comercio_id:CID,uuid:m.uuid,tipo,tipo_comp:m.efecto,fecha:m.fecha,rfc_emisor:m.rfcE,nombre_emisor:m.nombreE,rfc_receptor:m.rfcR,nombre_receptor:m.nombreR,subtotal:sub,descuento:0,iva,ret_iva:0,ret_isr:0,total:m.total,metodo_pago:"",forma_pago:"",uso_cfdi:"",moneda:"MXN",xml:null,estatus:m.estatus,fecha_cancelacion:m.fechaCancel,origen:"metadata"});
+      nuevos++;
+    }
   }
-  const msg=[ok?ok+" CFDI(s) cargados":"",dup?dup+" repetidos":"",bad?bad+" inválidos":"",otro?otro+" de otro RFC":""].filter(Boolean).join(" · ");
-  toast(msg||"Sin cambios");
+  // --- guardar ---
+  const inserts=xmlRows.concat(metaNuevos);
+  const colErr=m=>/estatus|origen|fecha_cancelacion|column|does not exist/i.test(m);
+  try{
+    for(let i=0;i<inserts.length;i+=50){
+      const chunk=inserts.slice(i,i+50);
+      const {error}=await sb.from("cfdis").upsert(chunk,{onConflict:"comercio_id,uuid",ignoreDuplicates:false}).select();
+      if(error){ if(/relation/i.test(error.message)){toast("Falta crear la tabla 'cfdis' (corre el SQL)");return;}
+                 if(colErr(error.message)){toast("Corre el SQL de Metadata (faltan columnas)");return;} throw error; }
+    }
+    for(const s of statusUpd){
+      const {error}=await sb.from("cfdis").update({estatus:s.estatus,fecha_cancelacion:s.fecha_cancelacion}).eq("comercio_id",CID).eq("uuid",s.uuid);
+      if(error&&colErr(error.message)){toast("Corre el SQL de Metadata (faltan columnas)");return;}
+    }
+  }catch(e){ toast("Error al guardar: "+(e.message||e)); }
+  const xc=await sb.from("cfdis").select("*").eq("comercio_id",CID).order("fecha",{ascending:false});
+  STATE.cfdis=(xc&&xc.data)||[];
+  const parts=[];
+  if(xmlRows.length)parts.push(xmlRows.length+" XML");
+  if(nuevos)parts.push(nuevos+" nuevas");
+  if(actual)parts.push(actual+" actualizadas");
+  if(cancel)parts.push(cancel+" canceladas");
+  if(dup)parts.push(dup+" repetidas");
+  if(omit)parts.push(omit+" omitidas (pago/nómina)");
+  if(otro)parts.push(otro+" de otro RFC");
+  if(bad)parts.push(bad+" inválidas");
+  toast(parts.join(" · ")||"Sin cambios");
   renderCFDI();
 }
+// Vigentes = no canceladas y solo efecto Ingreso/Egreso (excluye pagos/nómina/traslado)
+function cfdiVig(){return (STATE.cfdis||[]).filter(c=>c.estatus!=="cancelado"&&(!c.tipo_comp||c.tipo_comp==="I"||c.tipo_comp==="E"));}
 function cfdiMes(){return (STATE.cfdis||[]).filter(c=>inMonth(c.fecha));}
 function cfdiResumen(){
-  const ms=cfdiMes();
+  const ms=cfdiVig().filter(c=>inMonth(c.fecha));
   const sign=c=>c.tipo_comp==="E"?-1:1;
   const emit=ms.filter(c=>c.tipo==="emitido"), reci=ms.filter(c=>c.tipo==="recibido");
   const ivaTras=emit.reduce((a,c)=>a+sign(c)*(+c.iva||0),0);
@@ -1445,10 +1511,11 @@ function renderCFDI(){
   const money2=v=>(v<0?"−":"")+money(Math.abs(v));
   const tipoPill=c=>c.tipo==="emitido"?`<span class="tagcat" style="color:var(--ok)">Emitida</span>`:`<span class="tagcat" style="color:var(--warn)">Recibida</span>`;
   const ajuste=c=>Math.round(((+c.subtotal||0)+(+c.iva||0)-(+c.total||0))*100)/100;
-  const conAj=cfdiMes().filter(c=>Math.abs(ajuste(c))>=0.01);
-  const lista=cfdiMes().slice().sort((a,b)=>a.fecha<b.fecha?1:-1).map(c=>{const aj=ajuste(c);return `<div class="prod" data-del="${esc(c.id)}" style="cursor:default${Math.abs(aj)>=0.01?';border-left:3px solid var(--warn)':''}">
-      <div class="nm"><b>${esc((c.tipo==="emitido"?c.nombre_receptor:c.nombre_emisor)||"—")}</b><span>${tipoPill(c)} · ${fmtDate(c.fecha)} · ${esc(c.metodo_pago||"")} · IVA ${money(+c.iva||0)}${Math.abs(aj)>=0.01?` · <b style="color:var(--warn)">ret/desc ${money(Math.abs(aj))}</b>`:""}</span></div>
-      <div class="pr"><b>${money(+c.total||0)}</b><span style="font-size:10px">${esc(String(c.uuid||"").slice(0,8))}…</span></div></div>`;}).join("");
+  const conAj=cfdiMes().filter(c=>c.estatus!=="cancelado"&&Math.abs(ajuste(c))>=0.01);
+  const nCanc=cfdiMes().filter(c=>c.estatus==="cancelado").length;
+  const lista=cfdiMes().slice().sort((a,b)=>a.fecha<b.fecha?1:-1).map(c=>{const aj=ajuste(c);const canc=c.estatus==="cancelado";return `<div class="prod" data-del="${esc(c.id)}" style="cursor:default${canc?';opacity:.5':''}${!canc&&Math.abs(aj)>=0.01?';border-left:3px solid var(--warn)':''}">
+      <div class="nm"><b style="${canc?'text-decoration:line-through':''}">${esc((c.tipo==="emitido"?c.nombre_receptor:c.nombre_emisor)||"—")}</b><span>${tipoPill(c)} · ${fmtDate(c.fecha)}${canc?` · <b style="color:var(--danger)">CANCELADA</b>`:` · IVA ${money(+c.iva||0)}${Math.abs(aj)>=0.01?` · <b style="color:var(--warn)">ret/desc ${money(Math.abs(aj))}</b>`:""}`}</span></div>
+      <div class="pr"><b style="${canc?'text-decoration:line-through;color:var(--muted)':''}">${money(+c.total||0)}</b><span style="font-size:10px">${esc(String(c.uuid||"").slice(0,8))}…</span></div></div>`;}).join("");
   $("panelBody").innerHTML=`${mesNav()}
     ${!rfc?`<div class="card pad" style="margin-bottom:11px;border:1px solid var(--warn)"><p class="hint" style="margin:0">Escribe tu <b>RFC</b> en <b>Catálogo SAT</b> para poder clasificar tus facturas (emitidas vs recibidas).</p></div>`:""}
     <div class="kpis" style="margin-bottom:11px">
@@ -1459,10 +1526,10 @@ function renderCFDI(){
       <div class="kpi"><div class="l">Gastos (base)</div><div class="v num" style="color:var(--muted)">${money0(r.gastos)}</div><div class="s">subtotal recibidas</div></div>
       <div class="kpi"><div class="l">Ret. ISR</div><div class="v num" style="color:var(--muted)">${money0(r.retIsr)}</div><div class="s">te retuvieron</div></div>
     </div>
-    <input type="file" id="cfdiFile" accept=".xml,text/xml,application/xml" multiple style="display:none">
-    <button class="btn btn-p btn-block" id="cfdiBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:17px;height:17px;vertical-align:-3px"><path d="M12 3v12M7 8l5-5 5 5M5 21h14"/></svg> Subir XML de facturas</button>
-    <p class="hint" style="margin:8px 0 4px">Sube los XML de tus CFDIs (emitidos y recibidos). Se detecta solo cuáles son tuyos por tu RFC y no se duplican. El PDF es solo respaldo visual.</p>
-    <div class="l" style="font-size:11.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.05em;font-family:Jost;margin:12px 0 6px">Facturas de ${MESES[erM]} (${r.n})</div>
+    <input type="file" id="cfdiFile" accept=".xml,.txt,.csv,text/xml,application/xml,text/plain,text/csv" multiple style="display:none">
+    <button class="btn btn-p btn-block" id="cfdiBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:17px;height:17px;vertical-align:-3px"><path d="M12 3v12M7 8l5-5 5 5M5 21h14"/></svg> Subir XML o Metadata (SAT)</button>
+    <p class="hint" style="margin:8px 0 4px">Sube los <b>XML</b> (detalle exacto) o el <b>Metadata</b> (.txt de la descarga masiva del SAT: carga todas de un jalón y marca las canceladas). Se detecta cuáles son tuyas por tu RFC, no se duplican, y las canceladas no cuentan.</p>
+    <div class="l" style="font-size:11.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.05em;font-family:Jost;margin:12px 0 6px">Facturas de ${MESES[erM]} (${r.n} vigentes${nCanc?` · ${nCanc} cancelada(s)`:""})</div>
     ${lista?`<div class="card">${lista}</div>`:`<div class="empty" style="padding:26px">Sin CFDIs en ${MESES[erM]}. Sube tus XML para empezar.</div>`}
     ${conAj.length?`<p class="hint" style="margin-top:8px;color:var(--warn)"><b>${conAj.length} factura(s)</b> con retención o descuento (marcadas con borde amarillo): su total no es subtotal + IVA. Es normal; van a la cuenta "Retenciones y ajustes".</p>`:""}
     <p class="hint" style="margin-top:8px">El IVA se calcula al emitirse la factura (PUE). El <b>IVA del mes</b> = trasladado (cobrado) − acreditable (pagado).</p>`;
@@ -1494,7 +1561,7 @@ function isrTarifa(base,nMeses){ // tarifa elevada al nº de meses del periodo a
 function isrInicio(){const s=(fiscCfg().inicio||"2026-11").split("-");return {y:+s[0],m:(+s[1]||1)-1};}
 function ymStr(y,m){return y+"-"+String(m+1).padStart(2,"0");}
 function cfdiAcum(tipo,iniYM,finYM,field){
-  return (STATE.cfdis||[]).filter(c=>c.tipo===tipo&&(c.fecha||"").slice(0,7)>=iniYM&&(c.fecha||"").slice(0,7)<=finYM)
+  return cfdiVig().filter(c=>c.tipo===tipo&&(c.fecha||"").slice(0,7)>=iniYM&&(c.fecha||"").slice(0,7)<=finYM)
     .reduce((a,c)=>a+(c.tipo_comp==="E"?-1:1)*(+c[field]||0),0);
 }
 // Serie mes a mes desde el inicio del régimen hasta el mes seleccionado
