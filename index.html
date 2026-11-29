@@ -155,6 +155,7 @@
 <div id="printArea"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script>
 /* ============ CONFIG ============
    Puedes fijar tus llaves aquí (opcional). Si las dejas vacías,
@@ -1426,10 +1427,21 @@ async function onCFDIFiles(fileList){
   const rfc=fiscRFC();
   if(!rfc){toast("Primero escribe tu RFC en Catálogo SAT");return;}
   const all=[...fileList];
-  const xmlFiles=all.filter(f=>/\.xml$/i.test(f.name)||/xml/i.test(f.type));
-  const metaFiles=all.filter(f=>/\.(txt|csv)$/i.test(f.name));
-  const pdfs=all.filter(f=>/\.pdf$/i.test(f.name));
-  if(!xmlFiles.length&&!metaFiles.length){toast(pdfs.length?"Sube el XML o el Metadata (.txt del SAT)":"Sube XML (.xml) o Metadata (.txt)");return;}
+  // expandir ZIPs del SAT: saca el .txt (Metadata) o los .xml de adentro
+  const expanded=[];
+  for(const f of all){
+    if(/\.zip$/i.test(f.name)||/zip/i.test(f.type)){
+      if(typeof JSZip==="undefined"){toast("No cargó el lector de ZIP; descomprime y sube el .txt");continue;}
+      try{ const zip=await JSZip.loadAsync(f);
+        for(const nm of Object.keys(zip.files)){ const ent=zip.files[nm]; if(ent.dir)continue;
+          if(/\.(txt|csv|xml)$/i.test(nm)){ const content=await ent.async("string"); expanded.push({name:nm.split("/").pop(),type:/\.xml$/i.test(nm)?"text/xml":"text/plain",text:async()=>content}); } }
+      }catch(e){ toast("No se pudo abrir el ZIP"); }
+    } else expanded.push(f);
+  }
+  const xmlFiles=expanded.filter(f=>/\.xml$/i.test(f.name)||/xml/i.test(f.type));
+  const metaFiles=expanded.filter(f=>/\.(txt|csv)$/i.test(f.name));
+  const pdfs=expanded.filter(f=>/\.pdf$/i.test(f.name));
+  if(!xmlFiles.length&&!metaFiles.length){toast(pdfs.length?"Sube el XML, el Metadata (.txt) o el ZIP del SAT":"Sube XML, Metadata (.txt) o el ZIP del SAT");return;}
   let dup=0,bad=0,otro=0,nuevos=0,actual=0,cancel=0,omit=0;
   const RATE=0.16, n2m=v=>Math.round(v*100)/100;
   const existing=new Map(); (STATE.cfdis||[]).forEach(c=>existing.set(String(c.uuid||"").toUpperCase(),c));
@@ -1526,9 +1538,9 @@ function renderCFDI(){
       <div class="kpi"><div class="l">Gastos (base)</div><div class="v num" style="color:var(--muted)">${money0(r.gastos)}</div><div class="s">subtotal recibidas</div></div>
       <div class="kpi"><div class="l">Ret. ISR</div><div class="v num" style="color:var(--muted)">${money0(r.retIsr)}</div><div class="s">te retuvieron</div></div>
     </div>
-    <input type="file" id="cfdiFile" accept=".xml,.txt,.csv,text/xml,application/xml,text/plain,text/csv" multiple style="display:none">
-    <button class="btn btn-p btn-block" id="cfdiBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:17px;height:17px;vertical-align:-3px"><path d="M12 3v12M7 8l5-5 5 5M5 21h14"/></svg> Subir XML o Metadata (SAT)</button>
-    <p class="hint" style="margin:8px 0 4px">Sube los <b>XML</b> (detalle exacto) o el <b>Metadata</b> (.txt de la descarga masiva del SAT: carga todas de un jalón y marca las canceladas). Se detecta cuáles son tuyas por tu RFC, no se duplican, y las canceladas no cuentan.</p>
+    <input type="file" id="cfdiFile" accept=".xml,.txt,.csv,.zip,text/xml,application/xml,text/plain,text/csv,application/zip,application/x-zip-compressed" multiple style="display:none">
+    <button class="btn btn-p btn-block" id="cfdiBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:17px;height:17px;vertical-align:-3px"><path d="M12 3v12M7 8l5-5 5 5M5 21h14"/></svg> Subir XML, Metadata o ZIP del SAT</button>
+    <p class="hint" style="margin:8px 0 4px">Sube el <b>ZIP tal cual viene del SAT</b> (la app saca el .txt o los XML de adentro), o los <b>XML</b> sueltos. El Metadata carga todas de un jalón y marca las canceladas. Se detecta cuáles son tuyas por tu RFC y no se duplican.</p>
     <div class="l" style="font-size:11.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.05em;font-family:Jost;margin:12px 0 6px">Facturas de ${MESES[erM]} (${r.n} vigentes${nCanc?` · ${nCanc} cancelada(s)`:""})</div>
     ${lista?`<div class="card">${lista}</div>`:`<div class="empty" style="padding:26px">Sin CFDIs en ${MESES[erM]}. Sube tus XML para empezar.</div>`}
     ${conAj.length?`<p class="hint" style="margin-top:8px;color:var(--warn)"><b>${conAj.length} factura(s)</b> con retención o descuento (marcadas con borde amarillo): su total no es subtotal + IVA. Es normal; van a la cuenta "Retenciones y ajustes".</p>`:""}
